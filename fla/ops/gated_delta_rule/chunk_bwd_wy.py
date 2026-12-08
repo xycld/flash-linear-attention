@@ -18,11 +18,14 @@ from fla.utils import (
     IS_NVIDIA_HOPPER,
     IS_NVIDIA_SM100,
     IS_TF32_SUPPORTED,
+    TRITON_ABOVE_3_8_0,
     autotune_cache_kwargs,
     check_shared_mem,
 )
 
 DOT_PRECISION = tl.constexpr('tf32x3' if IS_TF32_SUPPORTED else 'ieee')
+# Hopper wgmma pipeliner stalls if b_dg_last reduction sits inside the 3-dot i_v loop.
+SPLIT_DG_LOOP = tl.constexpr(IS_NVIDIA_HOPPER)
 
 BK_LIST = [32, 64, 128] if check_shared_mem('ampere') else ([32, 64] if check_shared_mem() else [16, 32])
 BV_LIST = [64, 128] if check_shared_mem('ampere') else [16, 32]
@@ -33,16 +36,18 @@ def prune_wy_bwd_configs(configs, nargs, **kwargs):
     args = {**(nargs or {}), **kwargs}
     max_bk = max(min(BK_LIST), triton.next_power_of_2(args['K']))
     max_bv = max(min(BV_LIST), triton.next_power_of_2(args['V']))
+    v_dim = args['V']
     return [
         c for c in configs
-        if c.kwargs['BK'] <= max_bk and c.kwargs['BV'] <= max_bv
-        if not (
-            IS_NVIDIA_HOPPER
-            and args['V'] > c.kwargs['BV']
-            and c.kwargs['BK'] == 64
-            and c.kwargs['BV'] == 64
-            and c.num_warps == 4
-            and c.num_stages > 1
+        if c.kwargs['BK'] <= max_bk
+        and c.kwargs['BV'] <= max_bv
+        # Blackwell Triton < 3.8 has a dot-accumulator race in the V > BV loop at BK=128, num_warps=8
+        and not (
+            IS_NVIDIA_BLACKWELL
+            and not TRITON_ABOVE_3_8_0
+            and c.kwargs['BK'] == 128
+            and c.kwargs['BV'] < v_dim
+            and c.num_warps == 8
         )
     ]
 
@@ -65,7 +70,6 @@ def prune_wy_bwd_configs(configs, nargs, **kwargs):
     ],
     key=['BT', 'HV', 'STATE_V_FIRST', 'K', 'V', 'USE_G'],
     prune_configs_by={'early_config_prune': prune_wy_bwd_configs},
-    restore_value=['dv'],
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
@@ -201,10 +205,6 @@ def chunk_gated_delta_rule_bwd_kernel_wy_dqkg(
             b_dA = tl.dot(b_dvb, tl.trans(b_v_new), b_dA)
             b_ds = tl.dot(b_do, tl.trans(b_v_new), b_ds)
 
-            # reuse the dead dv buffer to pass dvb = A^T @ dv to the K-loop
-            tl.store(p_dv, b_dvb.to(p_dv.dtype.element_ty), mask=m_tv)
-        tl.debug_barrier()
-
     if USE_G:
         p_g = g + o_t * HV
         p_gn = g + (min(T, i_t * BT + BT) - 1).to(tl.int64) * HV
@@ -256,7 +256,7 @@ def chunk_gated_delta_rule_bwd_kernel_wy_dqkg(
         else:
             b_dq = tl.zeros([BT, BK], dtype=tl.float32)
             b_dk = tl.zeros([BT, BK], dtype=tl.float32)
-            b_dkgb = tl.zeros([BT, BK], dtype=tl.float32)
+            b_dw = tl.zeros([BT, BK], dtype=tl.float32)
             for i_v in range(tl.cdiv(V, BV)):
                 o_v = i_v * BV + tl.arange(0, BV)
                 m_v = o_v < V
@@ -267,7 +267,7 @@ def chunk_gated_delta_rule_bwd_kernel_wy_dqkg(
                 # [BT, BV]
                 b_v_new = tl.load(p_v_new, mask=m_tv, other=0.0)
                 b_do = tl.load(p_do, mask=m_tv, other=0.0)
-                b_dvb = tl.load(p_dv, mask=m_tv, other=0.0)
+                b_dv = tl.load(p_dv, mask=m_tv, other=0.0)
                 if STATE_V_FIRST:
                     m_h = m_v[:, None] & m_k[None, :]
                     p_h = h + o_v[:, None] * K + o_k[None, :]
@@ -276,9 +276,9 @@ def chunk_gated_delta_rule_bwd_kernel_wy_dqkg(
                     b_h = tl.load(p_h, mask=m_h, other=0.0)
                     b_dh = tl.load(p_dh, mask=m_h, other=0.0)
                     b_dq = tl.dot(b_do, b_h.to(b_do.dtype), b_dq)
-                    b_dkgb = tl.dot(b_dvb.to(b_v_new.dtype), b_h.to(b_v_new.dtype), b_dkgb)
+                    b_dw = tl.dot(b_dv.to(b_v_new.dtype), b_h.to(b_v_new.dtype), b_dw)
                     b_dk = tl.dot(b_v_new, b_dh.to(b_v_new.dtype), b_dk)
-                    if USE_G:
+                    if USE_G and not SPLIT_DG_LOOP:
                         b_dg_last += tl.sum(b_h.to(tl.float32) * b_dh.to(tl.float32)) * b_gn_exp
                 else:
                     m_h = m_k[:, None] & m_v[None, :]
@@ -290,10 +290,28 @@ def chunk_gated_delta_rule_bwd_kernel_wy_dqkg(
                     b_ht = tl.trans(b_h)
                     b_dht = tl.trans(b_dh)
                     b_dq = tl.dot(b_do, b_ht.to(b_do.dtype), b_dq)
-                    b_dkgb = tl.dot(b_dvb.to(b_v_new.dtype), b_ht.to(b_v_new.dtype), b_dkgb)
+                    b_dw = tl.dot(b_dv.to(b_v_new.dtype), b_ht.to(b_v_new.dtype), b_dw)
                     b_dk = tl.dot(b_v_new, b_dht.to(b_v_new.dtype), b_dk)
-                    if USE_G:
+                    if USE_G and not SPLIT_DG_LOOP:
                         b_dg_last += tl.sum(b_h.to(tl.float32) * b_dh.to(tl.float32)) * b_gn_exp
+
+            b_dkgb = tl.dot(b_A, b_dw.to(b_A.dtype))
+
+            if USE_G and SPLIT_DG_LOOP:
+                for i_v in range(tl.cdiv(V, BV)):
+                    o_v = i_v * BV + tl.arange(0, BV)
+                    m_v = o_v < V
+                    if STATE_V_FIRST:
+                        m_h = m_v[:, None] & m_k[None, :]
+                        p_h = h + o_v[:, None] * K + o_k[None, :]
+                        p_dh = dh + o_v[:, None] * K + o_k[None, :]
+                    else:
+                        m_h = m_k[:, None] & m_v[None, :]
+                        p_h = h + o_k[:, None] * V + o_v[None, :]
+                        p_dh = dh + o_k[:, None] * V + o_v[None, :]
+                    b_h = tl.load(p_h, mask=m_h, other=0.0)
+                    b_dh = tl.load(p_dh, mask=m_h, other=0.0)
+                    b_dg_last += tl.sum(b_h.to(tl.float32) * b_dh.to(tl.float32)) * b_gn_exp
 
         p_q = q + o_t[:, None] * (H * K) + o_k[None, :]
         p_k = k + o_t[:, None] * (H * K) + o_k[None, :]
